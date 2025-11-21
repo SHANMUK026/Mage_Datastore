@@ -1,0 +1,342 @@
+package mage.example.mage.service;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import mage.example.mage.config.ProductDescriptionConfig;
+import mage.example.mage.dto.CreateInstParamRequest;
+import mage.example.mage.dto.DescriptionResponse;
+import mage.example.mage.dto.InstParamResponse;
+import mage.example.mage.dto.ParamDefinitionResponse;
+import mage.example.mage.entity.EngineInstParamType;
+import mage.example.mage.repository.EngineInstParamTypeRepository;
+import mage.example.mage.repository.EngineLookupValueRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class InstParamTypeService {
+    
+    private final EngineInstParamTypeRepository instParamTypeRepository;
+    private final EngineLookupValueRepository lookupValueRepository;
+    private final ProductDescriptionConfig productDescriptionConfig;
+    
+    private static final List<Integer> ALLOWED_PRODUCT_IDS = List.of(0, 1, 2, 14, 3, 7);
+    
+    public void checkVersionDbPrerequisite() {
+        boolean hasVersionDb = lookupValueRepository.existsByLookupType("VERSION_DB");
+        if (!hasVersionDb) {
+            throw new RuntimeException("PREREQUISITE_MISSING: VERSION_DB must be created first");
+        }
+    }
+    
+    public void validateProductId(Integer productId) {
+        if (!ALLOWED_PRODUCT_IDS.contains(productId)) {
+            throw new RuntimeException("Invalid product_id. Allowed values: " + ALLOWED_PRODUCT_IDS);
+        }
+    }
+    
+    public ParamDefinitionResponse getParamDefinition(String paramCode) {
+        log.info("Looking up param definition: param_code={}", paramCode);
+        
+        // Validate paramCode
+        if (paramCode == null || paramCode.trim().isEmpty()) {
+            return null;
+        }
+        
+        // Normalize: trim and uppercase
+        String normalizedParamCode = paramCode.trim().toUpperCase();
+        
+        // Find by param_code (get first match)
+        Optional<EngineInstParamType> existingParam = instParamTypeRepository.findFirstByParamCode(normalizedParamCode);
+        
+        if (existingParam.isPresent()) {
+            EngineInstParamType param = existingParam.get();
+            return new ParamDefinitionResponse(
+                param.getInstanceType() != null ? param.getInstanceType() : "",
+                param.getEnabledFlag() != null ? param.getEnabledFlag() : "Y",
+                param.getMvDbName()
+            );
+        }
+        
+        // Not found - return null (frontend will allow manual entry)
+        return null;
+    }
+    
+    @Transactional
+    public InstParamResponse createOrUpdateInstParam(CreateInstParamRequest request) {
+        log.info("Creating/updating instance param: product_id={}, param_code={}", 
+                 request.getProduct_id(), request.getParam_code());
+        
+        // Validate request
+        if (request.getProduct_id() == null) {
+            throw new RuntimeException("product_id is required");
+        }
+        if (request.getParam_code() == null || request.getParam_code().trim().isEmpty()) {
+            throw new RuntimeException("param_code is required");
+        }
+        if (request.getParam_name() == null || request.getParam_name().trim().isEmpty()) {
+            throw new RuntimeException("param_name is required");
+        }
+        if (request.getDefault_value() == null || request.getDefault_value().trim().isEmpty()) {
+            throw new RuntimeException("default_value is required");
+        }
+        
+        // Check prerequisites
+        checkVersionDbPrerequisite();
+        validateProductId(request.getProduct_id());
+        
+        // Normalize: trim and uppercase
+        String normalizedParamCode = request.getParam_code().trim().toUpperCase();
+        String normalizedInstanceType = request.getInstance_type() != null && !request.getInstance_type().trim().isEmpty() ? 
+            request.getInstance_type().trim().toUpperCase() : null;
+        String normalizedMvDbName = request.getMv_db_name() != null && !request.getMv_db_name().trim().isEmpty() ? 
+            request.getMv_db_name().trim().toUpperCase() : null;
+        
+        // No duplicate check for mv_db_name - same lookup code can be used multiple times for multiple products
+        // Duplicate check for lookup_code is done on Lookup Types page only
+        // Use values directly from request (no need to lookup by param_code)
+        
+        // Validate required fields
+        if (normalizedInstanceType == null || normalizedMvDbName == null) {
+            throw new RuntimeException("instance_type and mv_db_name are required");
+        }
+        
+        // No duplicate check for param_code - same param_code can be saved multiple times
+        // Create new entry with values from request
+        // ID will be auto-generated by database (AUTO_INCREMENT)
+        EngineInstParamType newParam = new EngineInstParamType();
+        newParam.setProductId(request.getProduct_id());
+        newParam.setInstanceType(normalizedInstanceType);
+        newParam.setParamCode(normalizedParamCode);
+        newParam.setParamName(request.getParam_name().trim());
+        // Use param_desc from request if provided, otherwise use config
+        String paramDesc = (request.getParam_desc() != null && !request.getParam_desc().trim().isEmpty()) 
+            ? request.getParam_desc().trim() 
+            : productDescriptionConfig.getDescription(request.getProduct_id());
+        newParam.setParamDesc(paramDesc);
+        newParam.setDefaultValue(request.getDefault_value().trim());
+        newParam.setEnabledFlag(request.getEnabled_flag() != null && !request.getEnabled_flag().trim().isEmpty() ? 
+            request.getEnabled_flag().trim().toUpperCase() : "Y");
+        newParam.setMvDbName(normalizedMvDbName);
+        // Removed created_by_user_id, last_updated_by_user_id, and date fields - not needed
+        
+        EngineInstParamType saved = instParamTypeRepository.save(newParam);
+        log.info("Instance param created (new entry): product_id={}, param_code={}", 
+                 saved.getProductId(), saved.getParamCode());
+        
+        return mapToResponse(saved);
+    }
+    
+    public List<InstParamResponse> getInstParamsByProductId(Integer productId) {
+        checkVersionDbPrerequisite();
+        validateProductId(productId);
+        
+        List<EngineInstParamType> params = instParamTypeRepository.findByProductId(productId);
+        return params.stream()
+            .map(this::mapToResponse)
+            .collect(Collectors.toList());
+    }
+    
+    public List<String> getDescriptionsByProductId(Integer productId) {
+        checkVersionDbPrerequisite();
+        validateProductId(productId);
+        return instParamTypeRepository.findDistinctParamDescByProductId(productId);
+    }
+    
+    public List<String> getDescriptionsByProductIdAndMvDbName(Integer productId, String mvDbName) {
+        checkVersionDbPrerequisite();
+        validateProductId(productId);
+        // Always use 'O' (letter O) for mv_db_name when fetching descriptions (hardcoded)
+        // Query: SELECT DISTINCT param_desc FROM new_inst_param_types 
+        //        WHERE product_id = ? AND mv_db_name = 'O'
+        // Examples:
+        //   Framework (0): WHERE product_id = 0 AND mv_db_name = 'O'
+        //   iScramble (1): WHERE product_id = 1 AND mv_db_name = 'O'
+        //   iMonitor (2): WHERE product_id = 2 AND mv_db_name = 'O'
+        //   iDiscover (14): WHERE product_id = 14 AND mv_db_name = 'O'
+        //   iMask for Databases (3): WHERE product_id = 3 AND mv_db_name = 'O'
+        //   iMask for Apps (7): WHERE product_id = 7 AND mv_db_name = 'O'
+        String hardcodedMvDbName = "O";
+        log.info("=== Fetching descriptions for product_id={} with mv_db_name='{}' (hardcoded) ===", productId, hardcodedMvDbName);
+        log.info("Character code of mvDbName: {}", (int)hardcodedMvDbName.charAt(0));
+        log.info("Calling repository method: findDistinctParamDescByProductIdAndMvDbName({}, '{}')", productId, hardcodedMvDbName);
+        
+        try {
+            List<String> descriptions = instParamTypeRepository.findDistinctParamDescByProductIdAndMvDbName(productId, hardcodedMvDbName);
+            log.info("=== Repository returned {} description(s) ===", descriptions.size());
+            if (descriptions.isEmpty()) {
+                log.warn("⚠️ No descriptions found for product_id={} with mv_db_name='{}'.", productId, hardcodedMvDbName);
+                log.warn("⚠️ Check database manually: SELECT DISTINCT param_desc FROM new_inst_param_types WHERE product_id = {} AND mv_db_name = '{}'", 
+                        productId, hardcodedMvDbName);
+                // Try to see what values exist in database
+                List<EngineInstParamType> allParams = instParamTypeRepository.findByProductId(productId);
+                log.info("Total params for product_id={}: {}", productId, allParams.size());
+                if (!allParams.isEmpty()) {
+                    log.info("Sample mv_db_name values for product_id={}: {}", productId, 
+                            allParams.stream()
+                                .map(EngineInstParamType::getMvDbName)
+                                .distinct()
+                                .limit(5)
+                                .collect(java.util.stream.Collectors.toList()));
+                }
+            } else {
+                log.info("✅ Descriptions found (first 5): {}", descriptions.size() > 5 ? descriptions.subList(0, 5) : descriptions);
+            }
+            return descriptions;
+        } catch (Exception e) {
+            log.error("❌ Error fetching descriptions: ", e);
+            throw e;
+        }
+    }
+    
+    public DescriptionResponse getParamDetailsByDescription(Integer productId, String paramDesc, String mvDbName) {
+        checkVersionDbPrerequisite();
+        validateProductId(productId);
+        
+        if (paramDesc == null || paramDesc.trim().isEmpty()) {
+            return null;
+        }
+        
+        // Always use 'O' (letter O) for mv_db_name when fetching param details (hardcoded)
+        // Query: SELECT param_name, instance_type, mv_db_name, param_code, default_value, enabled_flag FROM new_inst_param_types 
+        //        WHERE product_id = ? AND mv_db_name = 'O' AND param_desc = ?
+        // Example: SELECT * FROM new_inst_param_types WHERE product_id = 0 AND mv_db_name = 'O'
+        // Using native query to avoid entity mapping issues with id column
+        String hardcodedMvDbName = "O";
+        
+        log.info("=== getParamDetailsByDescription called ===");
+        log.info("productId: {}, paramDesc: '{}' (length: {}), mvDbName: '{}' (hardcoded: '{}')", 
+                productId, paramDesc, paramDesc != null ? paramDesc.length() : 0, mvDbName, hardcodedMvDbName);
+        
+        String trimmedParamDesc = paramDesc.trim();
+        log.info("Trimmed paramDesc: '{}' (length: {})", trimmedParamDesc, trimmedParamDesc.length());
+        
+        // Try entity query first (more reliable)
+        try {
+            log.info("Trying entity query first: findByProductIdAndParamDescAndMvDbName({}, '{}', '{}')", 
+                    productId, trimmedParamDesc, hardcodedMvDbName);
+            List<EngineInstParamType> params = instParamTypeRepository.findByProductIdAndParamDescAndMvDbName(
+                productId, trimmedParamDesc, hardcodedMvDbName);
+            
+            log.info("Entity query returned {} result(s)", params != null ? params.size() : 0);
+            
+            if (params != null && !params.isEmpty()) {
+                EngineInstParamType param = params.get(0);
+                String paramName = param.getParamName() != null ? param.getParamName() : "";
+                String instanceType = param.getInstanceType() != null ? param.getInstanceType() : "";
+                String mvDbNameResult = param.getMvDbName() != null ? param.getMvDbName() : "";
+                String paramCode = param.getParamCode() != null ? param.getParamCode() : "";
+                String defaultValue = param.getDefaultValue() != null ? param.getDefaultValue() : "";
+                String enabledFlag = param.getEnabledFlag() != null ? param.getEnabledFlag() : "";
+                
+                log.info("Returning DescriptionResponse from entity: param_name='{}', instance_type='{}', mv_db_name='{}', param_code='{}', default_value='{}', enabled_flag='{}'", 
+                        paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+                
+                return new DescriptionResponse(paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+            } else {
+                log.warn("Entity query returned no results. Trying native query...");
+            }
+        } catch (Exception e) {
+            log.error("Entity query failed: {}", e.getMessage(), e);
+        }
+        
+        // Fallback to native query
+        try {
+            log.info("Trying native query: findByProductIdAndParamDescAndMvDbNameNative({}, '{}', '{}')", 
+                    productId, trimmedParamDesc, hardcodedMvDbName);
+            
+            List<Object[]> results = instParamTypeRepository.findByProductIdAndParamDescAndMvDbNameNative(
+                productId, trimmedParamDesc, hardcodedMvDbName);
+            
+            log.info("Native query returned {} result(s)", results != null ? results.size() : 0);
+            
+            if (results != null && !results.isEmpty()) {
+                Object[] result = results.get(0);
+                log.info("Native query result: {}", java.util.Arrays.toString(result));
+                
+                if (result != null && result.length >= 6) {
+                    String paramName = result[0] != null ? result[0].toString() : "";
+                    String instanceType = result[1] != null ? result[1].toString() : "";
+                    String mvDbNameResult = result[2] != null ? result[2].toString() : "";
+                    String paramCode = result[3] != null ? result[3].toString() : "";
+                    String defaultValue = result[4] != null ? result[4].toString() : "";
+                    String enabledFlag = result[5] != null ? result[5].toString() : "";
+                    
+                    log.info("Returning DescriptionResponse from native query: param_name='{}', instance_type='{}', mv_db_name='{}', param_code='{}', default_value='{}', enabled_flag='{}'", 
+                            paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+                    
+                    return new DescriptionResponse(paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+                } else {
+                    log.warn("Native query returned insufficient data: length={}", result != null ? result.length : 0);
+                }
+            } else {
+                log.warn("Native query (exact match) returned no results. Trying case-insensitive match...");
+                // Try case-insensitive match
+                List<Object[]> resultsCaseInsensitive = instParamTypeRepository.findByProductIdAndParamDescAndMvDbNameNativeCaseInsensitive(
+                    productId, trimmedParamDesc, hardcodedMvDbName);
+                
+                if (resultsCaseInsensitive != null && !resultsCaseInsensitive.isEmpty()) {
+                    Object[] result = resultsCaseInsensitive.get(0);
+                    log.info("Case-insensitive query result: {}", java.util.Arrays.toString(result));
+                    
+                    if (result != null && result.length >= 6) {
+                        String paramName = result[0] != null ? result[0].toString() : "";
+                        String instanceType = result[1] != null ? result[1].toString() : "";
+                        String mvDbNameResult = result[2] != null ? result[2].toString() : "";
+                        String paramCode = result[3] != null ? result[3].toString() : "";
+                        String defaultValue = result[4] != null ? result[4].toString() : "";
+                        String enabledFlag = result[5] != null ? result[5].toString() : "";
+                        
+                        log.info("Returning DescriptionResponse from case-insensitive query: param_name='{}', instance_type='{}', mv_db_name='{}', param_code='{}', default_value='{}', enabled_flag='{}'", 
+                                paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+                        
+                        return new DescriptionResponse(paramName, instanceType, mvDbNameResult, paramCode, defaultValue, enabledFlag);
+                    }
+                } else {
+                    log.warn("Case-insensitive query also returned no results");
+                    // Try to find what descriptions exist for this product_id and mv_db_name
+                    log.info("Checking what descriptions exist for product_id={} and mv_db_name='{}'", productId, hardcodedMvDbName);
+                    List<String> allDescriptions = instParamTypeRepository.findDistinctParamDescByProductIdAndMvDbName(productId, hardcodedMvDbName);
+                    log.info("Found {} description(s) for product_id={} and mv_db_name='{}': {}", 
+                            allDescriptions.size(), productId, hardcodedMvDbName, allDescriptions);
+                    if (!allDescriptions.isEmpty()) {
+                        log.info("Looking for exact match of '{}' in descriptions list...", trimmedParamDesc);
+                        boolean found = allDescriptions.stream().anyMatch(d -> d.equals(trimmedParamDesc));
+                        log.info("Exact match found: {}", found);
+                        if (!found) {
+                            log.warn("No exact match found. Checking for similar descriptions...");
+                            allDescriptions.forEach(d -> {
+                                log.info("  - '{}' (length: {}, equals: {})", d, d.length(), d.equals(trimmedParamDesc));
+                            });
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.error("Native query failed: {}", e.getMessage(), e);
+        }
+        
+        log.warn("No parameter details found for productId={}, paramDesc='{}'", productId, paramDesc);
+        return null;
+    }
+    
+    private InstParamResponse mapToResponse(EngineInstParamType param) {
+        return new InstParamResponse(
+            null, // No id field
+            param.getProductId(),
+            param.getInstanceType(),
+            param.getParamCode(),
+            param.getParamName(),
+            param.getParamDesc(),
+            param.getDefaultValue(),
+            param.getEnabledFlag(),
+            param.getMvDbName()
+        );
+    }
+}
